@@ -1,0 +1,1192 @@
+#!/usr/bin/env python3
+"""Probe Google result URLs with Scrapy and save collection outcomes by batch.
+
+The script reads CSV batches produced by apify_google_newsletter_search.py and
+writes matching CSV batches containing either the collected HTML or a detected
+failure/protection reason. It does not attempt to bypass challenges.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import hashlib
+import json
+import re
+import sys
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+try:
+    import scrapy
+    from scrapy.crawler import CrawlerProcess
+    from scrapy.exceptions import DownloadTimeoutError, IgnoreRequest
+    from twisted.internet.error import (
+        ConnectError,
+        ConnectionLost,
+        ConnectionRefusedError,
+        DNSLookupError,
+        NoRouteError,
+        TCPTimedOutError,
+        TimeoutError,
+    )
+    from twisted.web.client import ResponseNeverReceived
+except ImportError as exc:  # pragma: no cover - exercised only without Scrapy installed.
+    scrapy = None
+    CrawlerProcess = None
+    DownloadTimeoutError = None
+    IgnoreRequest = None
+    ConnectError = None
+    ConnectionLost = None
+    ConnectionRefusedError = None
+    DNSLookupError = None
+    NoRouteError = None
+    TCPTimedOutError = None
+    TimeoutError = None
+    ResponseNeverReceived = None
+    SCRAPY_IMPORT_ERROR = exc
+else:
+    SCRAPY_IMPORT_ERROR = None
+
+
+DEFAULT_INPUT_DIR = "data/google_search_batches"
+DEFAULT_OUTPUT_DIR = "data/scrapy_page_probe_batches"
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/125.0 Safari/537.36"
+)
+SCAN_CHARS = 1_000_000
+
+OUTPUT_FIELDS = [
+    "probed_at",
+    "source_batch_file",
+    "source_batch_index",
+    "source_row_number",
+    "source_query",
+    "source_search_page",
+    "source_result_type",
+    "source_position",
+    "source_absolute_position",
+    "source_title",
+    "source_url",
+    "source_displayed_url",
+    "source_description",
+    "request_url",
+    "final_url",
+    "redirect_urls",
+    "redirect_reasons",
+    "success",
+    "failure_type",
+    "failure_reason",
+    "protection_vendor",
+    "http_status",
+    "content_type",
+    "server",
+    "body_length",
+    "html_length",
+    "response_sha256",
+    "elapsed_seconds",
+    "detection_signals",
+    "error_type",
+    "error_message",
+    "body_preview",
+    "payload_type",
+    "object_count",
+    "form_count",
+    "control_count",
+    "input_count",
+    "button_count",
+    "select_count",
+    "textarea_count",
+    "signup_link_count",
+    "iframe_count",
+    "page_objects",
+    "html",
+]
+
+SOURCE_FIELD_MAP = {
+    "query": "source_query",
+    "search_page": "source_search_page",
+    "result_type": "source_result_type",
+    "position": "source_position",
+    "absolute_position": "source_absolute_position",
+    "title": "source_title",
+    "url": "source_url",
+    "displayed_url": "source_displayed_url",
+    "description": "source_description",
+}
+
+CLOUDFLARE_CHALLENGE_PATTERNS = [
+    "attention required! | cloudflare",
+    "checking if the site connection is secure",
+    "cloudflare ray id",
+    "cf-chl-",
+    "error code: 1020",
+    "just a moment...",
+    "needs to review the security of your connection",
+]
+
+CAPTCHA_CHALLENGE_PATTERNS = [
+    "are you a robot",
+    "captcha verification",
+    "complete the captcha",
+    "detected unusual traffic",
+    "please complete the security check",
+    "please verify that you are a human",
+    "robot check",
+    "solve this captcha",
+    "verify you are human",
+    "verify you are not a robot",
+]
+
+BOT_CHALLENGE_PATTERNS = [
+    "access to this page has been denied because we believe you are using automation tools",
+    "automated access",
+    "browser verification",
+    "enable javascript and cookies to continue",
+    "pardon our interruption",
+    "please enable cookies",
+    "please enable js",
+    "press and hold",
+    "security check to access",
+    "your browser will redirect",
+]
+
+VENDOR_PATTERNS = [
+    (
+        "datadome",
+        "datadome_challenge",
+        ["dd_captcha", "dd_cookie_test", "geo.captcha-delivery.com"],
+    ),
+    (
+        "perimeterx",
+        "perimeterx_challenge",
+        ["perimeterx", "px-captcha", "captcha.px-cdn.net"],
+    ),
+    (
+        "akamai",
+        "akamai_bot_manager",
+        ["akamai bot manager", "akamai-bm", "reference #18."],
+    ),
+    (
+        "imperva",
+        "imperva_incapsula",
+        ["incapsula", "imperva", "incap_ses", "visid_incap", "_incapsula_"],
+    ),
+    (
+        "sucuri",
+        "sucuri_firewall",
+        ["access denied - sucuri", "sucuri website firewall", "sucuri_cloudproxy"],
+    ),
+    (
+        "wordfence",
+        "wordfence_firewall",
+        ["generated by wordfence", "your access to this site has been limited"],
+    ),
+    (
+        "aws_waf",
+        "aws_waf_block",
+        ["aws waf", "request blocked", "the request could not be satisfied"],
+    ),
+]
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def set_large_csv_field_limit() -> None:
+    limit = sys.maxsize
+    while True:
+        try:
+            csv.field_size_limit(limit)
+            return
+        except OverflowError:
+            limit //= 10
+
+
+def parse_batch_index(path: Path) -> int:
+    match = re.search(r"batch_(\d+)\.csv$", path.name)
+    if not match:
+        raise ValueError(f"Could not parse batch index from {path}")
+    return int(match.group(1))
+
+
+def parse_batch_filter(values: list[str] | None) -> set[int] | None:
+    if not values:
+        return None
+
+    batch_indexes: set[int] = set()
+    for value in values:
+        for part in value.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            batch_indexes.add(int(part))
+    return batch_indexes
+
+
+def compact_preview(text: str, limit: int = 500) -> str:
+    return re.sub(r"\s+", " ", text).strip()[:limit]
+
+
+def json_cell(value: Any) -> str:
+    if value in (None, ""):
+        return ""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def clean_text(value: str, limit: int = 500) -> str:
+    return re.sub(r"\s+", " ", value).strip()[:limit]
+
+
+def first_attr(selector: Any, *names: str, limit: int = 500) -> str:
+    try:
+        attrs = selector.attrib
+    except (TypeError, ValueError):
+        return ""
+    for name in names:
+        value = attrs.get(name)
+        if value:
+            return clean_text(value, limit)
+    return ""
+
+
+def keep_attrs(selector: Any, names: tuple[str, ...]) -> dict[str, str]:
+    try:
+        attrs = selector.attrib
+    except (TypeError, ValueError):
+        return {}
+    kept: dict[str, str] = {}
+    for name in names:
+        value = attrs.get(name)
+        if value:
+            kept[name] = clean_text(value, 500)
+    return kept
+
+
+def selector_text(selector: Any, limit: int = 500) -> str:
+    return clean_text(" ".join(selector.xpath(".//text()[normalize-space()]").getall()), limit)
+
+
+def label_map(response: Any, max_text_chars: int) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    for label in response.css("label[for]"):
+        target = first_attr(label, "for")
+        text = selector_text(label, max_text_chars)
+        if target and text:
+            labels[target] = text
+    return labels
+
+
+def wrapping_label(selector: Any, max_text_chars: int) -> str:
+    label_text = selector.xpath("ancestor::label[1]//text()[normalize-space()]").getall()
+    if not label_text:
+        return ""
+    return clean_text(" ".join(label_text), max_text_chars)
+
+
+def control_object(selector: Any, labels_by_for: dict[str, str], max_text_chars: int) -> dict[str, Any] | None:
+    raw_tag = selector.root.tag if getattr(selector, "root", None) is not None else ""
+    tag = raw_tag.lower() if isinstance(raw_tag, str) else ""
+    attrs = keep_attrs(
+        selector,
+        (
+            "id",
+            "name",
+            "type",
+            "placeholder",
+            "autocomplete",
+            "aria-label",
+            "aria-describedby",
+            "required",
+            "value",
+        ),
+    )
+
+    input_type = attrs.get("type", "").lower()
+    if tag == "input" and input_type in {"hidden", "image"}:
+        return None
+
+    obj: dict[str, Any] = {"kind": "control", "tag": tag}
+    obj.update(attrs)
+
+    element_id = attrs.get("id", "")
+    label = labels_by_for.get(element_id) or wrapping_label(selector, max_text_chars)
+    if label:
+        obj["label"] = label
+
+    if tag == "button":
+        text = selector_text(selector, max_text_chars)
+        if text:
+            obj["text"] = text
+
+    if tag == "select":
+        options: list[dict[str, str]] = []
+        for option in selector.css("option")[:30]:
+            option_obj: dict[str, str] = {}
+            value = first_attr(option, "value")
+            text = selector_text(option, 120)
+            if value:
+                option_obj["value"] = value
+            if text:
+                option_obj["text"] = text
+            if option_obj:
+                options.append(option_obj)
+        if options:
+            obj["options"] = options
+
+    if tag == "textarea":
+        text = selector_text(selector, max_text_chars)
+        if text:
+            obj["text"] = text
+
+    return obj
+
+
+def controls_in(selector: Any, labels_by_for: dict[str, str], max_text_chars: int) -> list[dict[str, Any]]:
+    controls: list[dict[str, Any]] = []
+    for control in selector.css("input, button, select, textarea"):
+        obj = control_object(control, labels_by_for, max_text_chars)
+        if obj:
+            controls.append(obj)
+    return controls
+
+
+def extract_page_objects(response: Any, max_objects: int, max_text_chars: int) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    labels_by_for = label_map(response, max_text_chars)
+    objects: list[dict[str, Any]] = []
+    counts: Counter[str] = Counter()
+    controls_seen: set[int] = set()
+
+    for form in response.css("form"):
+        form_controls = controls_in(form, labels_by_for, max_text_chars)
+        for control in form.css("input, button, select, textarea"):
+            controls_seen.add(id(control.root))
+
+        obj: dict[str, Any] = {
+            "kind": "form",
+            "tag": "form",
+            "method": first_attr(form, "method").upper() or "GET",
+        }
+        action = first_attr(form, "action", limit=1000)
+        if action:
+            obj["action"] = response.urljoin(action)
+        attrs = keep_attrs(form, ("id", "name", "aria-label"))
+        obj.update(attrs)
+        text = selector_text(form, max_text_chars)
+        if text:
+            obj["text"] = text
+        if form_controls:
+            obj["controls"] = form_controls
+
+        objects.append(obj)
+        counts["form"] += 1
+        for control_obj in form_controls:
+            tag = str(control_obj.get("tag", ""))
+            counts["control"] += 1
+            if tag:
+                counts[tag] += 1
+        if len(objects) >= max_objects:
+            break
+
+    if len(objects) < max_objects:
+        for control in response.css("input, button, select, textarea"):
+            if id(control.root) in controls_seen:
+                continue
+            obj = control_object(control, labels_by_for, max_text_chars)
+            if not obj:
+                continue
+            objects.append(obj)
+            counts["control"] += 1
+            tag = str(obj.get("tag", ""))
+            if tag:
+                counts[tag] += 1
+            if len(objects) >= max_objects:
+                break
+
+    link_re = re.compile(r"\b(newsletter|subscribe|sign\s*up|signup|join|email|alerts?)\b", re.I)
+    if len(objects) < max_objects:
+        for link in response.css("a[href]"):
+            text = selector_text(link, max_text_chars)
+            href = first_attr(link, "href", limit=1000)
+            role = first_attr(link, "role")
+            class_name = first_attr(link, "class")
+            test_blob = f"{text} {href} {role} {class_name}"
+            if not href or not (role.lower() == "button" or link_re.search(test_blob)):
+                continue
+            objects.append(
+                {
+                    "kind": "link",
+                    "tag": "a",
+                    "text": text,
+                    "href": response.urljoin(href),
+                }
+            )
+            counts["signup_link"] += 1
+            if len(objects) >= max_objects:
+                break
+
+    iframe_re = re.compile(r"\b(form|signup|subscribe|newsletter|mailchimp|hubspot|substack|beehiiv|pico)\b", re.I)
+    if len(objects) < max_objects:
+        for iframe in response.css("iframe[src]"):
+            src = first_attr(iframe, "src", limit=1000)
+            title = first_attr(iframe, "title")
+            name = first_attr(iframe, "name")
+            if not src or not iframe_re.search(f"{src} {title} {name}"):
+                continue
+            obj = {"kind": "iframe", "tag": "iframe", "src": response.urljoin(src)}
+            if title:
+                obj["title"] = title
+            if name:
+                obj["name"] = name
+            objects.append(obj)
+            counts["iframe"] += 1
+            if len(objects) >= max_objects:
+                break
+
+    counts["object"] = len(objects)
+    return objects, dict(counts)
+
+
+def headers_to_dict(headers: Any) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    for key, values in headers.items():
+        name = key.decode("latin-1", errors="replace").lower()
+        result[name] = [value.decode("latin-1", errors="replace") for value in values]
+    return result
+
+
+def header_value(headers: dict[str, list[str]], name: str) -> str:
+    return ", ".join(headers.get(name.lower(), []))
+
+
+def match_patterns(haystack: str, patterns: list[str]) -> list[str]:
+    return [pattern for pattern in patterns if pattern in haystack]
+
+
+def looks_like_challenge_page(text: str, status: int) -> bool:
+    if status in {401, 403, 429, 503}:
+        return True
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", text[:50_000], flags=re.I | re.S)
+    title = compact_preview(title_match.group(1), 200).lower() if title_match else ""
+    return any(word in title for word in ("captcha", "robot", "access denied", "security check", "just a moment"))
+
+
+def is_html_response(content_type: str, text: str) -> bool:
+    lower_content_type = content_type.lower()
+    if "html" in lower_content_type:
+        return True
+
+    prefix = text[:4096].lstrip().lower()
+    return prefix.startswith("<!doctype html") or prefix.startswith("<html") or "<html" in prefix
+
+
+def classify_response(status: int, content_type: str, headers: dict[str, list[str]], text: str) -> dict[str, Any]:
+    scan = text[:SCAN_CHARS].lower()
+    header_blob = json.dumps(headers, sort_keys=True).lower()
+    combined = f"{header_blob}\n{scan}"
+    signals: list[str] = []
+
+    cloudflare_signals = match_patterns(combined, CLOUDFLARE_CHALLENGE_PATTERNS)
+    has_cloudflare_headers = (
+        "cf-ray" in headers
+        or "cf-cache-status" in headers
+        or "cloudflare" in header_value(headers, "server").lower()
+    )
+    if cloudflare_signals and (has_cloudflare_headers or looks_like_challenge_page(text, status)):
+        signals.extend(cloudflare_signals)
+        failure_type = "cloudflare_access_denied" if "error code: 1020" in cloudflare_signals else "cloudflare_challenge"
+        return {
+            "success": False,
+            "failure_type": failure_type,
+            "failure_reason": "Cloudflare challenge or access-denied page was returned.",
+            "protection_vendor": "cloudflare",
+            "detection_signals": signals,
+        }
+    if has_cloudflare_headers and status in {403, 429, 503, 520, 521, 522, 523, 524}:
+        signals.append("cloudflare response headers with blocking status")
+        return {
+            "success": False,
+            "failure_type": "cloudflare_block",
+            "failure_reason": f"Cloudflare returned HTTP {status}.",
+            "protection_vendor": "cloudflare",
+            "detection_signals": signals,
+        }
+
+    captcha_signals = match_patterns(scan, CAPTCHA_CHALLENGE_PATTERNS)
+    if captcha_signals and looks_like_challenge_page(text, status):
+        signals.extend(captcha_signals)
+        return {
+            "success": False,
+            "failure_type": "captcha_challenge",
+            "failure_reason": "A CAPTCHA or human-verification challenge page was returned.",
+            "protection_vendor": "captcha",
+            "detection_signals": signals,
+        }
+
+    for vendor, failure_type, patterns in VENDOR_PATTERNS:
+        vendor_signals = match_patterns(combined, patterns)
+        if not vendor_signals:
+            continue
+        vendor_looks_blocked = status in {401, 403, 429, 503} or looks_like_challenge_page(text, status)
+        if vendor_looks_blocked:
+            signals.extend(vendor_signals)
+            return {
+                "success": False,
+                "failure_type": failure_type,
+                "failure_reason": f"{vendor} protection or access-denied page was returned.",
+                "protection_vendor": vendor,
+                "detection_signals": signals,
+            }
+
+    bot_challenge_signals = match_patterns(scan, BOT_CHALLENGE_PATTERNS)
+    if bot_challenge_signals and looks_like_challenge_page(text, status):
+        signals.extend(bot_challenge_signals)
+        return {
+            "success": False,
+            "failure_type": "bot_challenge",
+            "failure_reason": "A generic anti-automation or JavaScript/cookie challenge page was returned.",
+            "protection_vendor": "unknown",
+            "detection_signals": signals,
+        }
+
+    if status == 401:
+        return {
+            "success": False,
+            "failure_type": "auth_required",
+            "failure_reason": "The server requires authentication.",
+            "protection_vendor": "",
+            "detection_signals": signals,
+        }
+    if status == 403:
+        geo_block_signals = match_patterns(scan, ["not available in your region", "not available in your country"])
+        if geo_block_signals:
+            signals.extend(geo_block_signals)
+            return {
+                "success": False,
+                "failure_type": "geo_blocked",
+                "failure_reason": "The server returned a regional availability block.",
+                "protection_vendor": "",
+                "detection_signals": signals,
+            }
+        return {
+            "success": False,
+            "failure_type": "access_denied",
+            "failure_reason": "The server returned HTTP 403.",
+            "protection_vendor": "",
+            "detection_signals": signals,
+        }
+    if status == 404:
+        return {
+            "success": False,
+            "failure_type": "not_found",
+            "failure_reason": "The server returned HTTP 404.",
+            "protection_vendor": "",
+            "detection_signals": signals,
+        }
+    if status == 410:
+        return {
+            "success": False,
+            "failure_type": "gone",
+            "failure_reason": "The server returned HTTP 410.",
+            "protection_vendor": "",
+            "detection_signals": signals,
+        }
+    if status == 429:
+        return {
+            "success": False,
+            "failure_type": "rate_limited",
+            "failure_reason": "The server returned HTTP 429.",
+            "protection_vendor": "",
+            "detection_signals": signals,
+        }
+    if status == 451:
+        return {
+            "success": False,
+            "failure_type": "legal_or_geo_block",
+            "failure_reason": "The server returned HTTP 451.",
+            "protection_vendor": "",
+            "detection_signals": signals,
+        }
+    if status >= 500:
+        return {
+            "success": False,
+            "failure_type": "server_error",
+            "failure_reason": f"The server returned HTTP {status}.",
+            "protection_vendor": "",
+            "detection_signals": signals,
+        }
+    if status >= 400:
+        return {
+            "success": False,
+            "failure_type": "http_error",
+            "failure_reason": f"The server returned HTTP {status}.",
+            "protection_vendor": "",
+            "detection_signals": signals,
+        }
+
+    if not text.strip():
+        if 300 <= status < 400:
+            return {
+                "success": False,
+                "failure_type": "redirect_without_body",
+                "failure_reason": f"The server returned HTTP {status} without a collectable body.",
+                "protection_vendor": "",
+                "detection_signals": signals,
+            }
+        return {
+            "success": False,
+            "failure_type": "empty_response",
+            "failure_reason": "The response body was empty.",
+            "protection_vendor": "",
+            "detection_signals": signals,
+        }
+
+    if not is_html_response(content_type, text):
+        return {
+            "success": False,
+            "failure_type": "non_html_response",
+            "failure_reason": f"The response content type was not HTML: {content_type or 'unknown'}.",
+            "protection_vendor": "",
+            "detection_signals": signals,
+        }
+
+    return {
+        "success": True,
+        "failure_type": "",
+        "failure_reason": "",
+        "protection_vendor": "",
+        "detection_signals": signals,
+    }
+
+
+def classify_download_failure(failure: Any) -> tuple[str, str]:
+    message = str(failure.value)
+    type_name = failure.type.__name__ if getattr(failure, "type", None) else type(failure.value).__name__
+
+    if DNSLookupError is not None and failure.check(DNSLookupError):
+        return "dns_lookup_failed", message
+    if DownloadTimeoutError is not None and failure.check(DownloadTimeoutError):
+        return "timeout", message
+    if TimeoutError is not None and TCPTimedOutError is not None and failure.check(TimeoutError, TCPTimedOutError):
+        return "timeout", message
+    if ConnectionRefusedError is not None and failure.check(ConnectionRefusedError):
+        return "connection_refused", message
+    if NoRouteError is not None and failure.check(NoRouteError):
+        return "no_route", message
+    if ResponseNeverReceived is not None and failure.check(ResponseNeverReceived):
+        return "response_never_received", message
+    if ConnectionLost is not None and failure.check(ConnectionLost):
+        return "connection_lost", message
+    if ConnectError is not None and failure.check(ConnectError):
+        return "connect_error", message
+    if IgnoreRequest is not None and failure.check(IgnoreRequest):
+        lowered = message.lower()
+        if "redirect" in lowered:
+            return "too_many_redirects", message
+        if "download maxsize" in lowered or "body size" in lowered:
+            return "response_too_large", message
+        return "request_ignored", message
+
+    lowered = f"{type_name}: {message}".lower()
+    if "certificate" in lowered or "ssl" in lowered or "tls" in lowered:
+        return "tls_error", message
+    if "took longer than" in lowered or "timeout" in lowered:
+        return "timeout", message
+    if "redirect" in lowered:
+        return "too_many_redirects", message
+    return "download_error", message
+
+
+def elapsed_seconds(job: dict[str, Any]) -> str:
+    started_at = job.get("started_at")
+    if not started_at:
+        return ""
+    return f"{time.monotonic() - float(started_at):.3f}"
+
+
+def source_columns(job: dict[str, Any]) -> dict[str, Any]:
+    row = {
+        "probed_at": utc_now(),
+        "source_batch_file": job["source_batch_file"],
+        "source_batch_index": job["source_batch_index"],
+        "source_row_number": job["source_row_number"],
+        "request_url": job["url"],
+    }
+    for source_name, output_name in SOURCE_FIELD_MAP.items():
+        row[output_name] = job["source_row"].get(source_name, "")
+    return row
+
+
+def response_text(response: Any) -> str:
+    try:
+        return response.text
+    except AttributeError:
+        encoding = getattr(response, "encoding", None) or "utf-8"
+        return response.body.decode(encoding, errors="replace")
+
+
+class ProbeStore:
+    def __init__(
+        self,
+        output_dir: Path,
+        batch_sources: dict[int, Path],
+        expected_counts: dict[int, int],
+        input_counts: dict[int, int],
+        duplicate_counts: dict[int, int],
+        overwrite: bool,
+    ) -> None:
+        self.output_dir = output_dir
+        self.batch_sources = batch_sources
+        self.expected_counts = expected_counts
+        self.input_counts = input_counts
+        self.duplicate_counts = duplicate_counts
+        self.overwrite = overwrite
+        self.files: dict[int, Any] = {}
+        self.writers: dict[int, csv.DictWriter[str]] = {}
+        self.status_counts: dict[int, Counter[str]] = defaultdict(Counter)
+        self.failure_counts: dict[int, Counter[str]] = defaultdict(Counter)
+        self.vendor_counts: dict[int, Counter[str]] = defaultdict(Counter)
+        self.row_counts: Counter[int] = Counter()
+        self.created_at = utc_now()
+
+    def output_path(self, batch_index: int) -> Path:
+        return self.output_dir / f"batch_{batch_index:06d}.csv"
+
+    def meta_path(self, batch_index: int) -> Path:
+        return self.output_dir / f"batch_{batch_index:06d}.meta.json"
+
+    def writer_for(self, batch_index: int) -> csv.DictWriter[str]:
+        if batch_index in self.writers:
+            return self.writers[batch_index]
+
+        path = self.output_path(batch_index)
+        if path.exists() and not self.overwrite:
+            raise RuntimeError(f"{path} already exists; pass --overwrite to replace it.")
+
+        file = path.open("w", encoding="utf-8", newline="")
+        writer: csv.DictWriter[str] = csv.DictWriter(file, fieldnames=OUTPUT_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        self.files[batch_index] = file
+        self.writers[batch_index] = writer
+        return writer
+
+    def record(self, batch_index: int, row: dict[str, Any]) -> None:
+        writer = self.writer_for(batch_index)
+        writer.writerow(row)
+        self.row_counts[batch_index] += 1
+        self.status_counts[batch_index][str(row.get("success", ""))] += 1
+        failure_type = str(row.get("failure_type") or "")
+        if failure_type:
+            self.failure_counts[batch_index][failure_type] += 1
+        vendor = str(row.get("protection_vendor") or "")
+        if vendor:
+            self.vendor_counts[batch_index][vendor] += 1
+
+    def close(self) -> None:
+        for file in self.files.values():
+            file.close()
+
+        for batch_index in sorted(self.batch_sources):
+            if batch_index not in self.writers:
+                self.writer_for(batch_index)
+                self.files[batch_index].close()
+
+            meta = {
+                "batch_index": batch_index,
+                "created_at": self.created_at,
+                "source_batch_file": str(self.batch_sources[batch_index]),
+                "input_rows": self.input_counts.get(batch_index, 0),
+                "scheduled_unique_rows": self.expected_counts.get(batch_index, 0),
+                "skipped_duplicate_rows": self.duplicate_counts.get(batch_index, 0),
+                "recorded_rows": self.row_counts.get(batch_index, 0),
+                "success_counts": dict(sorted(self.status_counts[batch_index].items())),
+                "failure_counts": dict(sorted(self.failure_counts[batch_index].items())),
+                "protection_vendor_counts": dict(sorted(self.vendor_counts[batch_index].items())),
+            }
+            self.meta_path(batch_index).write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
+
+
+if scrapy is not None:
+
+    class PageProbeSpider(scrapy.Spider):  # type: ignore[misc]
+        name = "page_probe"
+
+        def __init__(
+            self,
+            jobs: list[dict[str, Any]],
+            store: ProbeStore,
+            payload: str,
+            max_objects: int,
+            max_object_text_chars: int,
+            *args: Any,
+            **kwargs: Any,
+        ) -> None:
+            super().__init__(*args, **kwargs)
+            self.jobs = jobs
+            self.store = store
+            self.payload = payload
+            self.max_objects = max_objects
+            self.max_object_text_chars = max_object_text_chars
+
+        async def start(self) -> Any:
+            for job in self.jobs:
+                job["started_at"] = time.monotonic()
+                yield scrapy.Request(
+                    job["url"],
+                    callback=self.parse,
+                    errback=self.errback,
+                    dont_filter=True,
+                    meta={
+                        "job": job,
+                        "handle_httpstatus_all": True,
+                    },
+                )
+
+        def parse(self, response: Any) -> None:
+            job = response.meta["job"]
+            headers = headers_to_dict(response.headers)
+            content_type = header_value(headers, "content-type")
+            server = header_value(headers, "server")
+            text = response_text(response)
+            verdict = classify_response(response.status, content_type, headers, text)
+            success = bool(verdict["success"])
+            objects: list[dict[str, Any]] = []
+            object_counts: dict[str, int] = {}
+            if success and self.payload in {"objects", "both"}:
+                objects, object_counts = extract_page_objects(response, self.max_objects, self.max_object_text_chars)
+
+            row = source_columns(job)
+            row.update(
+                {
+                    "final_url": response.url,
+                    "redirect_urls": json_cell(response.meta.get("redirect_urls", [])),
+                    "redirect_reasons": json_cell(response.meta.get("redirect_reasons", [])),
+                    "success": str(success).lower(),
+                    "failure_type": verdict["failure_type"],
+                    "failure_reason": verdict["failure_reason"],
+                    "protection_vendor": verdict["protection_vendor"],
+                    "http_status": response.status,
+                    "content_type": content_type,
+                    "server": server,
+                    "body_length": len(response.body),
+                    "html_length": len(text) if success else "",
+                    "response_sha256": hashlib.sha256(response.body).hexdigest(),
+                    "elapsed_seconds": elapsed_seconds(job),
+                    "detection_signals": json_cell(verdict["detection_signals"]),
+                    "error_type": "",
+                    "error_message": "",
+                    "body_preview": "" if success else compact_preview(text),
+                    "payload_type": self.payload if success else "",
+                    "object_count": object_counts.get("object", "") if success else "",
+                    "form_count": object_counts.get("form", "") if success else "",
+                    "control_count": object_counts.get("control", "") if success else "",
+                    "input_count": object_counts.get("input", "") if success else "",
+                    "button_count": object_counts.get("button", "") if success else "",
+                    "select_count": object_counts.get("select", "") if success else "",
+                    "textarea_count": object_counts.get("textarea", "") if success else "",
+                    "signup_link_count": object_counts.get("signup_link", "") if success else "",
+                    "iframe_count": object_counts.get("iframe", "") if success else "",
+                    "page_objects": json_cell(objects) if success and self.payload in {"objects", "both"} else "",
+                    "html": text if success and self.payload in {"html", "both"} else "",
+                }
+            )
+            self.store.record(int(job["source_batch_index"]), row)
+
+        def errback(self, failure: Any) -> None:
+            job = failure.request.meta["job"]
+            failure_type, failure_reason = classify_download_failure(failure)
+            row = source_columns(job)
+            row.update(
+                {
+                    "final_url": failure.request.url,
+                    "redirect_urls": json_cell(failure.request.meta.get("redirect_urls", [])),
+                    "redirect_reasons": json_cell(failure.request.meta.get("redirect_reasons", [])),
+                    "success": "false",
+                    "failure_type": failure_type,
+                    "failure_reason": failure_reason,
+                    "protection_vendor": "",
+                    "http_status": "",
+                    "content_type": "",
+                    "server": "",
+                    "body_length": "",
+                    "html_length": "",
+                    "response_sha256": "",
+                    "elapsed_seconds": elapsed_seconds(job),
+                    "detection_signals": "",
+                    "error_type": failure.type.__name__ if getattr(failure, "type", None) else "",
+                    "error_message": str(failure.value),
+                    "body_preview": "",
+                    "payload_type": "",
+                    "object_count": "",
+                    "form_count": "",
+                    "control_count": "",
+                    "input_count": "",
+                    "button_count": "",
+                    "select_count": "",
+                    "textarea_count": "",
+                    "signup_link_count": "",
+                    "iframe_count": "",
+                    "page_objects": "",
+                    "html": "",
+                }
+            )
+            self.store.record(int(job["source_batch_index"]), row)
+
+        def closed(self, reason: str) -> None:
+            self.store.close()
+
+
+def find_batch_files(input_dir: Path, batch_filter: set[int] | None) -> list[Path]:
+    files = sorted(input_dir.glob("batch_*.csv"))
+    if batch_filter is None:
+        return files
+    return [path for path in files if parse_batch_index(path) in batch_filter]
+
+
+def build_jobs(
+    batch_files: list[Path],
+    output_dir: Path,
+    url_column: str,
+    max_rows: int,
+    overwrite: bool,
+    allow_duplicates: bool,
+) -> tuple[list[dict[str, Any]], dict[int, Path], dict[int, int], dict[int, int], dict[int, int], list[Path]]:
+    jobs: list[dict[str, Any]] = []
+    batch_sources: dict[int, Path] = {}
+    expected_counts: dict[int, int] = {}
+    input_counts: dict[int, int] = {}
+    duplicate_counts: dict[int, int] = {}
+    skipped_outputs: list[Path] = []
+    remaining = max_rows
+    seen_urls: set[str] = set()
+
+    for batch_file in batch_files:
+        batch_index = parse_batch_index(batch_file)
+        output_path = output_dir / f"batch_{batch_index:06d}.csv"
+        if output_path.exists() and not overwrite:
+            skipped_outputs.append(output_path)
+            continue
+
+        batch_sources[batch_index] = batch_file
+        with batch_file.open("r", encoding="utf-8", newline="") as file:
+            reader = csv.DictReader(file)
+            for source_row_number, source_row in enumerate(reader, start=1):
+                input_counts[batch_index] = input_counts.get(batch_index, 0) + 1
+                url = (source_row.get(url_column) or "").strip()
+                if not url:
+                    continue
+                if not allow_duplicates and url in seen_urls:
+                    duplicate_counts[batch_index] = duplicate_counts.get(batch_index, 0) + 1
+                    continue
+                seen_urls.add(url)
+                jobs.append(
+                    {
+                        "source_batch_file": str(batch_file),
+                        "source_batch_index": batch_index,
+                        "source_row_number": source_row_number,
+                        "source_row": source_row,
+                        "url": url,
+                    }
+                )
+                expected_counts[batch_index] = expected_counts.get(batch_index, 0) + 1
+                if max_rows:
+                    remaining -= 1
+                    if remaining <= 0:
+                        return jobs, batch_sources, expected_counts, input_counts, duplicate_counts, skipped_outputs
+
+    return jobs, batch_sources, expected_counts, input_counts, duplicate_counts, skipped_outputs
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Use Scrapy to probe each URL from Google result batches, classify collection failures, "
+            "and save matching output CSV batches."
+        )
+    )
+    parser.add_argument("--input-dir", default=DEFAULT_INPUT_DIR, help="Directory containing input batch_*.csv files.")
+    parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR, help="Directory for probe result CSV batches.")
+    parser.add_argument("--batch", action="append", help="Only run selected batch index(es), e.g. --batch 1 or --batch 1,2.")
+    parser.add_argument("--url-column", default="url", help="Input CSV column containing the target URL.")
+    parser.add_argument("--max-rows", type=int, default=0, help="Optional total row cap for test runs. 0 means no cap.")
+    parser.add_argument("--overwrite", action="store_true", help="Replace existing output batch CSVs.")
+    parser.add_argument("--allow-duplicates", action="store_true", help="Schedule duplicate URLs instead of keeping only the first row per URL.")
+    parser.add_argument(
+        "--payload",
+        choices=("objects", "html", "both"),
+        default="objects",
+        help="What to save for successful pages. Default stores compact form/control/link objects instead of raw HTML.",
+    )
+    parser.add_argument("--max-objects", type=int, default=250, help="Maximum extracted objects to save per successful page.")
+    parser.add_argument("--max-object-text-chars", type=int, default=500, help="Maximum text length saved per extracted object field.")
+    parser.add_argument("--dry-run", action="store_true", help="Print the planned batches and exit.")
+    parser.add_argument("--concurrency", type=int, default=6, help="Concurrent Scrapy requests.")
+    parser.add_argument("--timeout", type=int, default=25, help="Per-request download timeout in seconds.")
+    parser.add_argument("--download-delay", type=float, default=0.25, help="Delay between requests per domain.")
+    parser.add_argument("--respect-robots", action="store_true", help="Enable Scrapy's robots.txt obey setting.")
+    parser.add_argument("--user-agent", default=DEFAULT_USER_AGENT, help="User-Agent header used by Scrapy.")
+    parser.add_argument("--log-level", default="INFO", help="Scrapy log level.")
+    parser.add_argument(
+        "--log-file",
+        default="scrapy_page_probe.log",
+        help="Log filename inside --output-dir. Use an empty string to disable file logging.",
+    )
+    return parser.parse_args()
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    if args.max_rows < 0:
+        raise SystemExit("--max-rows must be 0 or greater.")
+    if args.concurrency < 1:
+        raise SystemExit("--concurrency must be at least 1.")
+    if args.timeout < 1:
+        raise SystemExit("--timeout must be at least 1.")
+    if args.download_delay < 0:
+        raise SystemExit("--download-delay must be 0 or greater.")
+    if args.max_objects < 1:
+        raise SystemExit("--max-objects must be at least 1.")
+    if args.max_object_text_chars < 1:
+        raise SystemExit("--max-object-text-chars must be at least 1.")
+
+    input_dir = Path(args.input_dir).resolve()
+    output_dir = Path(args.output_dir).resolve()
+    if input_dir == output_dir:
+        raise SystemExit("--output-dir must be different from --input-dir so source batches are not overwritten.")
+
+
+def main() -> int:
+    if SCRAPY_IMPORT_ERROR is not None:
+        print(
+            "Missing Scrapy. Install it with: python3 -m pip install scrapy",
+            file=sys.stderr,
+        )
+        print(f"Import error: {SCRAPY_IMPORT_ERROR}", file=sys.stderr)
+        return 2
+
+    set_large_csv_field_limit()
+    args = parse_args()
+    validate_args(args)
+
+    input_dir = Path(args.input_dir)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    batch_filter = parse_batch_filter(args.batch)
+    batch_files = find_batch_files(input_dir, batch_filter)
+    if not batch_files:
+        print(f"No input batches found in {input_dir}.", file=sys.stderr)
+        return 1
+
+    jobs, batch_sources, expected_counts, input_counts, duplicate_counts, skipped_outputs = build_jobs(
+        batch_files=batch_files,
+        output_dir=output_dir,
+        url_column=args.url_column,
+        max_rows=args.max_rows,
+        overwrite=args.overwrite,
+        allow_duplicates=args.allow_duplicates,
+    )
+
+    for skipped_output in skipped_outputs:
+        print(f"Skipping existing output {skipped_output}; pass --overwrite to replace it.", flush=True)
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "input_dir": str(input_dir),
+                    "output_dir": str(output_dir),
+                    "batch_files": [str(path) for path in batch_files],
+                    "batches_to_run": sorted(batch_sources),
+                    "job_count": len(jobs),
+                    "input_counts": input_counts,
+                    "scheduled_unique_counts": expected_counts,
+                    "skipped_duplicate_counts": duplicate_counts,
+                    "skipped_outputs": [str(path) for path in skipped_outputs],
+                    "payload": args.payload,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    if not jobs:
+        print("No URLs to probe after filtering/skipping.", flush=True)
+        return 0
+
+    settings = {
+        "BOT_NAME": "scrapy_page_probe",
+        "CONCURRENT_REQUESTS": args.concurrency,
+        "CONCURRENT_REQUESTS_PER_DOMAIN": max(1, min(args.concurrency, 4)),
+        "DOWNLOAD_DELAY": args.download_delay,
+        "DOWNLOAD_TIMEOUT": args.timeout,
+        "HTTPERROR_ALLOW_ALL": True,
+        "LOG_LEVEL": args.log_level,
+        "REDIRECT_ENABLED": True,
+        "RETRY_ENABLED": False,
+        "ROBOTSTXT_OBEY": args.respect_robots,
+        "USER_AGENT": args.user_agent,
+    }
+    if args.log_file:
+        settings["LOG_FILE"] = str(output_dir / args.log_file)
+
+    store = ProbeStore(
+        output_dir=output_dir,
+        batch_sources=batch_sources,
+        expected_counts=expected_counts,
+        input_counts=input_counts,
+        duplicate_counts=duplicate_counts,
+        overwrite=args.overwrite,
+    )
+
+    print(
+        f"Probing {len(jobs)} URL rows from {len(batch_sources)} batch file(s). "
+        f"Output: {output_dir}",
+        flush=True,
+    )
+    process = CrawlerProcess(settings)
+    process.crawl(
+        PageProbeSpider,
+        jobs=jobs,
+        store=store,
+        payload=args.payload,
+        max_objects=args.max_objects,
+        max_object_text_chars=args.max_object_text_chars,
+    )
+    process.start()
+
+    total_success = 0
+    total_failure = 0
+    total_failures_by_type: Counter[str] = Counter()
+    total_vendors: Counter[str] = Counter()
+    for batch_index in sorted(batch_sources):
+        success = store.status_counts[batch_index].get("true", 0)
+        failure = store.status_counts[batch_index].get("false", 0)
+        total_success += success
+        total_failure += failure
+        total_failures_by_type.update(store.failure_counts[batch_index])
+        total_vendors.update(store.vendor_counts[batch_index])
+        print(
+            f"batch_{batch_index:06d}.csv: {success} collected, {failure} failed "
+            f"({store.output_path(batch_index)})",
+            flush=True,
+        )
+
+    print(f"Total: {total_success} collected, {total_failure} failed.", flush=True)
+    if total_failures_by_type:
+        print(f"Failure types: {dict(sorted(total_failures_by_type.items()))}", flush=True)
+    if total_vendors:
+        print(f"Protection vendors: {dict(sorted(total_vendors.items()))}", flush=True)
+    if args.log_file:
+        print(f"Scrapy log: {output_dir / args.log_file}", flush=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
