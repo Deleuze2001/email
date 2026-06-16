@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .db import fetch_all
+from shared.db import fetch_all
 
 
 BROWSER_JOB_SQL = """
@@ -34,6 +34,7 @@ JOIN google_results gr ON gr.id = pp.google_result_id
 LEFT JOIN browser_probes bp ON bp.page_probe_id = pp.id
 WHERE pp.success = true
   AND bp.id IS NULL
+  {run_filter}
 ORDER BY
     CASE
         WHEN lower(coalesce(pp.final_url, '') || ' ' || coalesce(gr.url, '')) ~
@@ -53,8 +54,14 @@ LIMIT %s
 """
 
 
-def build_jobs(conn: Any, limit: int) -> list[dict[str, Any]]:
-    rows = fetch_all(conn, BROWSER_JOB_SQL, (limit,))
+def build_jobs(conn: Any, limit: int, discovery_run_id: int | None = None) -> list[dict[str, Any]]:
+    run_filter = ""
+    params: list[Any] = []
+    if discovery_run_id is not None:
+        run_filter = "AND gr.discovery_run_id = %s"
+        params.append(discovery_run_id)
+    params.append(limit)
+    rows = fetch_all(conn, BROWSER_JOB_SQL.format(run_filter=run_filter), tuple(params))
     jobs: list[dict[str, Any]] = []
     for row in rows:
         source_row = {
@@ -139,6 +146,8 @@ def insert_browser_probe(conn: Any, job: dict[str, Any], row: dict[str, Any]) ->
             email_input_label,
             email_input_visible_text,
             email_input_form_selector,
+            email_input_html,
+            required_fields,
             submit_control_found,
             submit_selector,
             submit_frame_url,
@@ -150,6 +159,7 @@ def insert_browser_probe(conn: Any, job: dict[str, Any], row: dict[str, Any]) ->
             submit_name,
             submit_id,
             submit_form_selector,
+            submit_html,
             candidate_email_inputs,
             candidate_submit_controls,
             fill_attempted,
@@ -190,6 +200,8 @@ def insert_browser_probe(conn: Any, job: dict[str, Any], row: dict[str, Any]) ->
             %(email_input_label)s,
             %(email_input_visible_text)s,
             %(email_input_form_selector)s,
+            %(email_input_html)s,
+            %(required_fields)s::jsonb,
             %(submit_control_found)s,
             %(submit_selector)s,
             %(submit_frame_url)s,
@@ -201,6 +213,7 @@ def insert_browser_probe(conn: Any, job: dict[str, Any], row: dict[str, Any]) ->
             %(submit_name)s,
             %(submit_id)s,
             %(submit_form_selector)s,
+            %(submit_html)s,
             %(candidate_email_inputs)s::jsonb,
             %(candidate_submit_controls)s::jsonb,
             %(fill_attempted)s,
@@ -241,6 +254,8 @@ def insert_browser_probe(conn: Any, job: dict[str, Any], row: dict[str, Any]) ->
             email_input_label = EXCLUDED.email_input_label,
             email_input_visible_text = EXCLUDED.email_input_visible_text,
             email_input_form_selector = EXCLUDED.email_input_form_selector,
+            email_input_html = EXCLUDED.email_input_html,
+            required_fields = EXCLUDED.required_fields,
             submit_control_found = EXCLUDED.submit_control_found,
             submit_selector = EXCLUDED.submit_selector,
             submit_frame_url = EXCLUDED.submit_frame_url,
@@ -252,6 +267,7 @@ def insert_browser_probe(conn: Any, job: dict[str, Any], row: dict[str, Any]) ->
             submit_name = EXCLUDED.submit_name,
             submit_id = EXCLUDED.submit_id,
             submit_form_selector = EXCLUDED.submit_form_selector,
+            submit_html = EXCLUDED.submit_html,
             candidate_email_inputs = EXCLUDED.candidate_email_inputs,
             candidate_submit_controls = EXCLUDED.candidate_submit_controls,
             fill_attempted = EXCLUDED.fill_attempted,
@@ -294,6 +310,8 @@ def insert_browser_probe(conn: Any, job: dict[str, Any], row: dict[str, Any]) ->
             "email_input_label": row.get("email_input_label") or "",
             "email_input_visible_text": row.get("email_input_visible_text") or "",
             "email_input_form_selector": row.get("email_input_form_selector") or "",
+            "email_input_html": row.get("email_input_html") or "",
+            "required_fields": json.dumps(json_or_empty(row.get("required_fields"))),
             "submit_control_found": as_bool(row.get("submit_control_found")),
             "submit_selector": row.get("submit_selector") or "",
             "submit_frame_url": row.get("submit_frame_url") or "",
@@ -305,6 +323,7 @@ def insert_browser_probe(conn: Any, job: dict[str, Any], row: dict[str, Any]) ->
             "submit_name": row.get("submit_name") or "",
             "submit_id": row.get("submit_id") or "",
             "submit_form_selector": row.get("submit_form_selector") or "",
+            "submit_html": row.get("submit_html") or "",
             "candidate_email_inputs": json.dumps(json_or_empty(row.get("candidate_email_inputs"))),
             "candidate_submit_controls": json.dumps(json_or_empty(row.get("candidate_submit_controls"))),
             "fill_attempted": as_bool(row.get("fill_attempted")),
@@ -328,16 +347,17 @@ def run_browser_db_probe(
     action_timeout: int,
     settle_ms: int,
     log_level: str,
+    discovery_run_id: int | None = None,
 ) -> dict[str, Any]:
     import argparse
     import logging
     from collections import Counter
 
-    import browser_signup_probe
+    from collector import browser_signup_probe
     from playwright.sync_api import sync_playwright
 
     logging.getLogger("browser_signup_probe").setLevel(getattr(logging, log_level.upper(), logging.INFO))
-    jobs = build_jobs(conn, limit)
+    jobs = build_jobs(conn, limit, discovery_run_id)
     if not jobs:
         return {"scheduled": 0, "pipeline_worked": 0, "pipeline_failed": 0}
 

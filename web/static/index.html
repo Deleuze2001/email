@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Newsletter Discovery</title>
+    <link rel="stylesheet" href="/static/styles.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>Discovery</h1>
+        <p id="runTitle">No run loaded</p>
+      </div>
+      <div class="topbar-actions">
+        <span id="keyBadge" class="badge">API key missing</span>
+        <button id="launchButton" type="button">Launch Phase 1</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="config-panel" aria-label="Discovery configuration">
+        <div class="panel-header">
+          <h2>Configuration</h2>
+          <button id="previewButton" type="button">Preview</button>
+        </div>
+
+        <form id="apiKeyForm" class="inline-form">
+          <label for="apiKey">Apify API key</label>
+          <input id="apiKey" name="apiKey" type="password" autocomplete="off">
+          <button type="submit">Save</button>
+        </form>
+
+        <div class="grid two">
+          <label>
+            Google search runs
+            <input id="maxGoogleSearchRuns" type="number" min="0" step="1">
+          </label>
+          <label>
+            Target rows
+            <input id="targetRows" type="number" min="0" step="100">
+          </label>
+          <label>
+            Location
+            <input id="countryCode" maxlength="8">
+          </label>
+          <label>
+            Interface language
+            <input id="languageCode" maxlength="8">
+          </label>
+          <label>
+            Search language
+            <input id="searchLanguage" maxlength="8">
+          </label>
+          <label>
+            Pages per query
+            <input id="maxPagesPerQuery" type="number" min="1" step="1">
+          </label>
+          <label>
+            After date
+            <input id="afterDate" type="date">
+          </label>
+          <label>
+            Before date
+            <input id="beforeDate" type="date">
+          </label>
+        </div>
+
+        <label>
+          Search queries
+          <textarea id="searchQueries" rows="5" spellcheck="false"></textarea>
+        </label>
+
+        <label>
+          Expansion queries
+          <textarea id="expansionQueries" rows="6" spellcheck="false"></textarea>
+        </label>
+
+        <label>
+          Expansion topics
+          <textarea id="expansionTopics" rows="6" spellcheck="false"></textarea>
+        </label>
+
+        <label>
+          Excluded mainstream websites
+          <textarea id="excludedMainstreamSites" rows="7" spellcheck="false"></textarea>
+        </label>
+
+        <details>
+          <summary>Apify REST body</summary>
+          <pre id="actorPreview">{}</pre>
+        </details>
+      </section>
+
+      <section class="run-panel" aria-label="Discovery progress">
+        <div class="steps">
+          <article class="step" id="stepGoogle">
+            <h2>1. Google</h2>
+            <strong id="googleCount">0</strong>
+            <span>rows</span>
+            <div class="meter"><span></span></div>
+          </article>
+          <article class="step" id="stepScrapy">
+            <h2>2. Scrapy</h2>
+            <strong id="scrapyCount">0</strong>
+            <span>probed</span>
+            <div class="meter"><span></span></div>
+          </article>
+          <article class="step" id="stepBrowser">
+            <h2>3. Browser</h2>
+            <strong id="browserCount">0</strong>
+            <span>probed</span>
+            <div class="meter"><span></span></div>
+          </article>
+        </div>
+
+        <div class="breakdowns">
+          <section>
+            <div class="panel-header">
+              <h2>Scrapy Breakdown</h2>
+              <span id="scrapyStatus" class="badge">idle</span>
+            </div>
+            <div id="pageSuccessChart" class="bar-chart"></div>
+            <div class="tables">
+              <table>
+                <caption>Failure Types</caption>
+                <tbody id="pageFailures"></tbody>
+              </table>
+              <table>
+                <caption>Protection Vendors</caption>
+                <tbody id="pageVendors"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section>
+            <div class="panel-header">
+              <h2>Browser Breakdown</h2>
+              <span id="browserStatus" class="badge">idle</span>
+            </div>
+            <div id="browserPipelineChart" class="bar-chart"></div>
+            <div class="tables">
+              <table>
+                <caption>Selectors</caption>
+                <tbody id="selectorCounts"></tbody>
+              </table>
+              <table>
+                <caption>Browser Failures</caption>
+                <tbody id="browserFailures"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+
+        <section>
+          <div class="panel-header">
+            <h2>Selector Samples</h2>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>URL</th>
+                  <th>Email selector</th>
+                  <th>Submit selector</th>
+                  <th>Required</th>
+                </tr>
+              </thead>
+              <tbody id="browserSamples"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section>
+          <div class="panel-header">
+            <h2>Events</h2>
+            <span id="eventStatus" class="badge">waiting</span>
+          </div>
+          <ol id="events" class="events"></ol>
+        </section>
+      </section>
+    </main>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>

@@ -1,5 +1,56 @@
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    is_secret BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS discovery_runs (
+    id BIGSERIAL PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'queued',
+    current_step TEXT NOT NULL DEFAULT 'queued',
+    config JSONB NOT NULL DEFAULT '{}'::jsonb,
+    apify_actor_input JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error_message TEXT NOT NULL DEFAULT '',
+    google_requested_runs INTEGER NOT NULL DEFAULT 0,
+    google_completed_runs INTEGER NOT NULL DEFAULT 0,
+    google_result_count INTEGER NOT NULL DEFAULT 0,
+    page_probe_count INTEGER NOT NULL DEFAULT 0,
+    page_probe_success_count INTEGER NOT NULL DEFAULT 0,
+    page_probe_failure_count INTEGER NOT NULL DEFAULT 0,
+    browser_probe_count INTEGER NOT NULL DEFAULT 0,
+    browser_pipeline_worked_count INTEGER NOT NULL DEFAULT 0,
+    browser_pipeline_failed_count INTEGER NOT NULL DEFAULT 0,
+    started_at TIMESTAMPTZ,
+    google_started_at TIMESTAMPTZ,
+    google_completed_at TIMESTAMPTZ,
+    scrapy_started_at TIMESTAMPTZ,
+    scrapy_completed_at TIMESTAMPTZ,
+    browser_started_at TIMESTAMPTZ,
+    browser_completed_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_discovery_runs_status ON discovery_runs (status, id);
+
+CREATE TABLE IF NOT EXISTS discovery_run_events (
+    id BIGSERIAL PRIMARY KEY,
+    discovery_run_id BIGINT NOT NULL REFERENCES discovery_runs(id) ON DELETE CASCADE,
+    step TEXT NOT NULL DEFAULT '',
+    level TEXT NOT NULL DEFAULT 'info',
+    message TEXT NOT NULL DEFAULT '',
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_discovery_run_events_run ON discovery_run_events (discovery_run_id, id);
+
 CREATE TABLE IF NOT EXISTS google_results (
     id BIGSERIAL PRIMARY KEY,
+    discovery_run_id BIGINT REFERENCES discovery_runs(id) ON DELETE SET NULL,
     source_batch_file TEXT NOT NULL,
     source_batch_index INTEGER NOT NULL,
     source_row_number INTEGER NOT NULL,
@@ -24,6 +75,7 @@ CREATE TABLE IF NOT EXISTS google_results (
 
 CREATE INDEX IF NOT EXISTS idx_google_results_url ON google_results (url);
 CREATE INDEX IF NOT EXISTS idx_google_results_query ON google_results (query);
+CREATE INDEX IF NOT EXISTS idx_google_results_discovery_run ON google_results (discovery_run_id);
 
 CREATE TABLE IF NOT EXISTS page_probes (
     id BIGSERIAL PRIMARY KEY,
@@ -100,6 +152,8 @@ CREATE TABLE IF NOT EXISTS browser_probes (
     email_input_label TEXT NOT NULL DEFAULT '',
     email_input_visible_text TEXT NOT NULL DEFAULT '',
     email_input_form_selector TEXT NOT NULL DEFAULT '',
+    email_input_html TEXT NOT NULL DEFAULT '',
+    required_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
     submit_control_found BOOLEAN NOT NULL DEFAULT false,
     submit_selector TEXT NOT NULL DEFAULT '',
     submit_frame_url TEXT NOT NULL DEFAULT '',
@@ -111,6 +165,7 @@ CREATE TABLE IF NOT EXISTS browser_probes (
     submit_name TEXT NOT NULL DEFAULT '',
     submit_id TEXT NOT NULL DEFAULT '',
     submit_form_selector TEXT NOT NULL DEFAULT '',
+    submit_html TEXT NOT NULL DEFAULT '',
     candidate_email_inputs JSONB NOT NULL DEFAULT '[]'::jsonb,
     candidate_submit_controls JSONB NOT NULL DEFAULT '[]'::jsonb,
     fill_attempted BOOLEAN NOT NULL DEFAULT false,
@@ -128,3 +183,13 @@ CREATE TABLE IF NOT EXISTS browser_probes (
 CREATE INDEX IF NOT EXISTS idx_browser_probes_pipeline_worked ON browser_probes (pipeline_worked);
 CREATE INDEX IF NOT EXISTS idx_browser_probes_email_found ON browser_probes (email_input_found);
 CREATE INDEX IF NOT EXISTS idx_browser_probes_submit_found ON browser_probes (submit_control_found);
+
+ALTER TABLE google_results
+    ADD COLUMN IF NOT EXISTS discovery_run_id BIGINT REFERENCES discovery_runs(id) ON DELETE SET NULL;
+
+ALTER TABLE browser_probes
+    ADD COLUMN IF NOT EXISTS email_input_html TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS required_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS submit_html TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_google_results_discovery_run ON google_results (discovery_run_id);

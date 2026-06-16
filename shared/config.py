@@ -1,4 +1,4 @@
-"""Configuration helpers for the newsletter pipeline."""
+"""Configuration helpers shared by the web, collector, and legacy CLI."""
 
 from __future__ import annotations
 
@@ -38,3 +38,4 @@ def settings(env_file: str | Path = ".env") -> Settings:
         database_url=os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL),
         test_email=os.environ.get("TEST_EMAIL", ""),
     )
+

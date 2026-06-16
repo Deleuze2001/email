@@ -1,4 +1,4 @@
-"""Small psycopg wrapper and SQL helpers."""
+"""Small psycopg wrapper and SQL helpers shared across containers."""
 
 from __future__ import annotations
 
@@ -57,3 +57,4 @@ def fetch_one(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> dict[str, An
     with conn.cursor() as cur:
         cur.execute(sql, params)
         return cur.fetchone()
+

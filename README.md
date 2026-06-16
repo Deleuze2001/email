@@ -1,86 +1,82 @@
-# Newsletter Pipeline
+# Newsletter Discovery
 
-This project discovers likely newsletter/signup pages from preserved Google result batches, probes pages with Scrapy, then uses Playwright to identify email inputs and signup controls.
+This repo is now organized around a web-launched discovery phase:
 
-It intentionally does **not** submit forms on third-party sites. Browser probing is `probe_only`: it records whether a page looks actionable, the selectors found, and why.
+1. Google search through Apify into `google_results`
+2. Scrapy accessibility/protection probes into `page_probes`
+3. Playwright selector probes into `browser_probes`
 
-## Fedora Silverblue
+The browser probe remains `probe_only`. It records selectors, candidate controls, raw HTML for the selected email input and subscribe button, required fields in the selected form, and failure/debug details. It does not submit third-party forms.
 
-Use rootless Podman when available:
-
-```sh
-podman compose up -d postgres
-```
-
-If your Silverblue host does not have the Python tooling you want, use a toolbox and work from this repo directory:
+## Containers
 
 ```sh
-toolbox create newsletter-pipeline
-toolbox enter newsletter-pipeline
-python3 -m venv .venv
-. .venv/bin/activate
-python3 -m pip install -r requirements.txt
-python3 -m playwright install chromium
+podman compose up -d postgres web collector
 ```
 
-This execution environment did not have `podman`, `docker`, `toolbox`, or `psql` installed, so the database container files were added but not launched here.
-
-## Data Preservation
-
-The preserved Apify/Google data is:
+Open the UI at:
 
 ```text
-data/google_search_batches_v2
+http://localhost:8000
 ```
 
-That folder is intentionally unignored in `.gitignore`. Other generated probe outputs are disposable.
+The compose stack has three app targets:
 
-## Database Flow
+- `shared/`: shared DB/config/discovery code
+- `web/`: FastAPI app and static UI
+- `collector/`: Apify, Scrapy, Playwright, import, CLI, and worker code
 
-Create `.env` from `.env.example`, then start Postgres:
+The UI stores the Apify API key in Postgres, so `.env` no longer needs `APIFY_API_TOKEN`. The environment variable still works as a fallback for CLI or non-UI use.
+
+## Phase 1 UI
+
+The first screen is the discovery control surface. It can configure:
+
+- excluded mainstream websites
+- expansion topics
+- search queries
+- Google run cap and target rows
+- location, search language, and interface language
+- before and after dates
+- Apify API key
+
+The form generates the Apify REST body preview before launch. Launching creates a queued `discovery_runs` row; the collector executes Google, Scrapy, and browser steps while the UI streams progress, tables, and CSS/JS charts.
+
+## Database
+
+Initialize or update schema:
 
 ```sh
-cp .env.example .env
-podman compose up -d postgres
+python3 -m collector.cli init-db
 ```
 
-Initialize schema and import preserved Google CSVs:
+The main tables are:
+
+- `discovery_runs` and `discovery_run_events`
+- `google_results`
+- `page_probes`
+- `browser_probes`
+- `app_settings`
+
+Preserved CSV data can still be imported:
 
 ```sh
-python3 -m newsletter_pipeline.cli init-db
-python3 -m newsletter_pipeline.cli import-google-csv --input-dir data/google_search_batches_v2
-python3 -m newsletter_pipeline.cli stats
+python3 -m collector.cli import-google-csv --input-dir data/google_search_batches_v2
+python3 -m collector.cli stats
 ```
 
-Or run the CLI inside the app container:
+Legacy bounded probes still work:
 
 ```sh
-podman compose --profile app run --rm app init-db
-podman compose --profile app run --rm app import-google-csv --input-dir data/google_search_batches_v2
-podman compose --profile app run --rm app stats
+python3 -m collector.cli probe-pages --limit 200
+python3 -m collector.cli probe-browser --limit 100
 ```
 
-Run probes in bounded batches:
+## Legacy CSV Scripts
+
+The original CSV scripts remain for comparison:
 
 ```sh
-python3 -m newsletter_pipeline.cli probe-pages --limit 200
-python3 -m newsletter_pipeline.cli probe-browser --limit 100
-python3 -m newsletter_pipeline.cli stats
+python3 -m collector.scrapy_page_probe --input-dir data/google_search_batches_v2 --output-dir data/scrapy_page_probe_batches_v2
+python3 -m collector.browser_signup_probe --input-dir data/scrapy_page_probe_batches_v2 --output-dir data/browser_signup_probe_batches
 ```
-
-Optional local fill, still without submission:
-
-```sh
-python3 -m newsletter_pipeline.cli probe-browser --limit 25 --fill-email-locally
-```
-
-## Legacy Scripts
-
-The original CSV scripts remain for comparison and fast experimentation:
-
-```sh
-python3 scrapy_page_probe.py --input-dir data/google_search_batches_v2 --output-dir data/scrapy_page_probe_batches_v2
-python3 browser_signup_probe.py --input-dir data/scrapy_page_probe_batches_v2 --output-dir data/browser_signup_probe_batches
-```
-
-The DB-backed commands are the intended production path.

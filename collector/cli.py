@@ -6,9 +6,9 @@ import argparse
 import json
 from pathlib import Path
 
-from .config import settings
-from .db import connect, fetch_one, init_db
 from .imports import import_google_csv_dir
+from shared.config import settings
+from shared.db import connect, fetch_one, init_db
 
 
 DEFAULT_USER_AGENT = (
@@ -79,6 +79,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
             conn,
             """
             SELECT
+                (SELECT count(*) FROM discovery_runs) AS discovery_runs,
                 (SELECT count(*) FROM google_results) AS google_results,
                 (SELECT count(*) FROM page_probes) AS page_probes,
                 (SELECT count(*) FROM page_probes WHERE success = true) AS page_successes,

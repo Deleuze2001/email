@@ -7,11 +7,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .db import execute_many
+from shared.db import execute_many
 
 
 GOOGLE_INSERT_SQL = """
 INSERT INTO google_results (
+    discovery_run_id,
     source_batch_file,
     source_batch_index,
     source_row_number,
@@ -30,6 +31,7 @@ INSERT INTO google_results (
     dataset_id,
     raw
 ) VALUES (
+    %(discovery_run_id)s,
     %(source_batch_file)s,
     %(source_batch_index)s,
     %(source_row_number)s,
@@ -50,6 +52,7 @@ INSERT INTO google_results (
 )
 ON CONFLICT (source_batch_file, source_row_number)
 DO UPDATE SET
+    discovery_run_id = EXCLUDED.discovery_run_id,
     query = EXCLUDED.query,
     search_url = EXCLUDED.search_url,
     search_page = EXCLUDED.search_page,
@@ -106,6 +109,7 @@ def google_rows_from_csv(path: Path) -> list[dict[str, Any]]:
             rows.append(
                 {
                     "source_batch_file": str(path),
+                    "discovery_run_id": None,
                     "source_batch_index": batch_index,
                     "source_row_number": row_number,
                     "query": row.get("query") or "",

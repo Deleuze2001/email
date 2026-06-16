@@ -18,10 +18,37 @@ services:
       timeout: 5s
       retries: 20
 
-  app:
+  shared:
     build:
       context: .
       dockerfile: Containerfile
+      target: shared
+    image: localhost/newsletter-pipeline-shared:latest
+    profiles:
+      - build
+
+  web:
+    build:
+      context: .
+      dockerfile: Containerfile
+      target: web
+    container_name: newsletter-pipeline-web
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://newsletter:newsletter@postgres:5432/newsletter_pipeline
+    ports:
+      - "${WEB_PORT:-8000}:8000"
+
+  collector:
+    build:
+      context: .
+      dockerfile: Containerfile
+      target: collector
+    container_name: newsletter-pipeline-collector
+    restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
@@ -29,11 +56,7 @@ services:
       DATABASE_URL: postgresql://newsletter:newsletter@postgres:5432/newsletter_pipeline
       TEST_EMAIL: ${TEST_EMAIL:-}
       APIFY_API_TOKEN: ${APIFY_API_TOKEN:-}
-    volumes:
-      - ./data/google_search_batches_v2:/app/data/google_search_batches_v2:ro,Z
-      - ./docs:/app/docs:Z
-    profiles:
-      - app
 
 volumes:
   postgres-data:
+

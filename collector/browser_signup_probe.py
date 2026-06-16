@@ -97,6 +97,8 @@ OUTPUT_FIELDS = [
     "email_input_label",
     "email_input_visible_text",
     "email_input_form_selector",
+    "email_input_html",
+    "required_fields",
     "submit_control_found",
     "submit_selector",
     "submit_frame_url",
@@ -108,6 +110,7 @@ OUTPUT_FIELDS = [
     "submit_name",
     "submit_id",
     "submit_form_selector",
+    "submit_html",
     "candidate_email_inputs",
     "candidate_submit_controls",
     "fill_attempted",
@@ -132,6 +135,10 @@ DETECT_SCRIPT = r"""
 
   function clean(value) {
     return String(value || "").replace(/\s+/g, " ").trim().slice(0, 500);
+  }
+
+  function htmlOf(el) {
+    return String(el.outerHTML || "").slice(0, 5000);
   }
 
   function cssEscape(value) {
@@ -206,6 +213,34 @@ DETECT_SCRIPT = r"""
     return `${parentSelector} > ${tag}:nth-of-type(${index || 1})`;
   }
 
+  function requiredFieldsIn(form, emailSelector) {
+    return Array.from(form.querySelectorAll("input, select, textarea"))
+      .map((el) => {
+        const selector = selectorFor(el);
+        const tag = el.tagName.toLowerCase();
+        const type = (el.getAttribute("type") || "").toLowerCase();
+        if (selector === emailSelector) return null;
+        if (["hidden", "submit", "button", "image"].includes(type)) return null;
+        if (!(el.required || el.hasAttribute("required") || el.getAttribute("aria-required") === "true")) return null;
+        return {
+          selector,
+          formSelector: selectorFor(form),
+          html: htmlOf(el),
+          tag,
+          type,
+          name: clean(el.getAttribute("name")),
+          id: clean(el.getAttribute("id")),
+          placeholder: clean(el.getAttribute("placeholder")),
+          label: labelFor(el),
+          visibleText: visibleTextNear(el),
+          visible: isVisible(el),
+          required: true
+        };
+      })
+      .filter(Boolean)
+      .slice(0, 20);
+  }
+
   function wordsIn(text, words) {
     const lowered = text.toLowerCase();
     return words.filter((word) => lowered.includes(word));
@@ -262,9 +297,12 @@ DETECT_SCRIPT = r"""
     }
     if (score < 35) return null;
     const form = el.closest("form");
+    const selector = selectorFor(el);
     return {
-      selector: selectorFor(el),
+      selector,
       formSelector: form ? selectorFor(form) : "",
+      html: htmlOf(el),
+      requiredFields: form ? requiredFieldsIn(form, selector) : [],
       score,
       reason: reasons.join("; "),
       tag,
@@ -315,6 +353,7 @@ DETECT_SCRIPT = r"""
     return {
       selector: selectorFor(el),
       formSelector,
+      html: htmlOf(el),
       score,
       reason: reasons.join("; "),
       tag,
@@ -758,6 +797,8 @@ def empty_result(job: dict[str, Any], url: str) -> dict[str, Any]:
             "email_input_label": "",
             "email_input_visible_text": "",
             "email_input_form_selector": "",
+            "email_input_html": "",
+            "required_fields": "",
             "submit_control_found": "false",
             "submit_selector": "",
             "submit_frame_url": "",
@@ -769,6 +810,7 @@ def empty_result(job: dict[str, Any], url: str) -> dict[str, Any]:
             "submit_name": "",
             "submit_id": "",
             "submit_form_selector": "",
+            "submit_html": "",
             "candidate_email_inputs": "",
             "candidate_submit_controls": "",
             "fill_attempted": "false",
@@ -865,6 +907,8 @@ def probe_job(context: Any, job: dict[str, Any], args: argparse.Namespace, test_
                 "email_input_label": email_candidate.get("label", ""),
                 "email_input_visible_text": email_candidate.get("visibleText", ""),
                 "email_input_form_selector": email_candidate.get("formSelector", ""),
+                "email_input_html": email_candidate.get("html", ""),
+                "required_fields": json_cell(email_candidate.get("requiredFields", [])),
                 "submit_control_found": str(bool(submit_candidate)).lower(),
                 "submit_selector": submit_candidate.get("selector", ""),
                 "submit_frame_url": submit_candidate.get("frameUrl", ""),
@@ -876,6 +920,7 @@ def probe_job(context: Any, job: dict[str, Any], args: argparse.Namespace, test_
                 "submit_name": submit_candidate.get("name", ""),
                 "submit_id": submit_candidate.get("id", ""),
                 "submit_form_selector": submit_candidate.get("formSelector", ""),
+                "submit_html": submit_candidate.get("html", ""),
                 "candidate_email_inputs": json_cell(detected["email_inputs"][: args.max_candidates_saved]),
                 "candidate_submit_controls": json_cell(detected["submit_controls"][: args.max_candidates_saved]),
                 "fill_attempted": str(fill_attempted).lower(),

@@ -7,7 +7,7 @@ import json
 from collections import Counter
 from typing import Any
 
-from .db import fetch_all
+from shared.db import fetch_all
 
 
 PAGE_PROBE_JOB_SQL = """
@@ -29,6 +29,7 @@ FROM google_results gr
 LEFT JOIN page_probes pp ON pp.google_result_id = gr.id
 WHERE pp.id IS NULL
   AND gr.url <> ''
+  {run_filter}
 ORDER BY gr.id
 LIMIT %s
 """
@@ -38,8 +39,14 @@ def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
 
 
-def build_jobs(conn: Any, limit: int) -> list[dict[str, Any]]:
-    rows = fetch_all(conn, PAGE_PROBE_JOB_SQL, (limit,))
+def build_jobs(conn: Any, limit: int, discovery_run_id: int | None = None) -> list[dict[str, Any]]:
+    run_filter = ""
+    params: list[Any] = []
+    if discovery_run_id is not None:
+        run_filter = "AND gr.discovery_run_id = %s"
+        params.append(discovery_run_id)
+    params.append(limit)
+    rows = fetch_all(conn, PAGE_PROBE_JOB_SQL.format(run_filter=run_filter), tuple(params))
     jobs: list[dict[str, Any]] = []
     for row in rows:
         source_row = {
@@ -245,18 +252,19 @@ def run_scrapy_db_probe(
     max_object_text_chars: int,
     log_level: str,
     user_agent: str,
+    discovery_run_id: int | None = None,
 ) -> dict[str, Any]:
-    import scrapy_page_probe
+    from collector import scrapy_page_probe
     from scrapy.crawler import CrawlerProcess
 
-    jobs = build_jobs(conn, limit)
+    jobs = build_jobs(conn, limit, discovery_run_id)
     if not jobs:
         return {"scheduled": 0, "success": 0, "failure": 0, "failures": {}}
 
     store = DbProbeStore(conn, jobs)
     process = CrawlerProcess(
         {
-            "BOT_NAME": "newsletter_pipeline_page_probe",
+            "BOT_NAME": "email_bomb_collector_page_probe",
             "CONCURRENT_REQUESTS": concurrency,
             "CONCURRENT_REQUESTS_PER_DOMAIN": max(1, min(concurrency, 4)),
             "DOWNLOAD_DELAY": download_delay,
