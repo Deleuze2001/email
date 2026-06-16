@@ -127,8 +127,8 @@ SIGNUP_LINK_RE = re.compile(
 DETECT_SCRIPT = r"""
 () => {
   const POSITIVE = ["email", "e-mail", "newsletter", "subscribe", "subscription", "signup", "sign up", "register", "join", "alerts", "digest", "briefing"];
-  const SUBMIT_POSITIVE = ["subscribe", "sign up", "signup", "register", "join", "submit", "continue", "next", "get started", "send", "start"];
-  const NEGATIVE = ["search", "login", "log in", "sign in", "password", "username", "donate", "cart", "checkout", "comment", "reply"];
+  const SUBMIT_POSITIVE = ["subscribe", "sign up", "signup", "register", "join", "submit", "send"];
+  const NEGATIVE = ["search", "login", "log in", "sign in", "password", "username", "donate", "cart", "checkout", "comment", "reply", "honeypot", "ohnohoney"];
 
   function clean(value) {
     return String(value || "").replace(/\s+/g, " ").trim().slice(0, 500);
@@ -280,8 +280,11 @@ DETECT_SCRIPT = r"""
   function scoreSubmitControl(el, preferredFormSelector) {
     const tag = el.tagName.toLowerCase();
     const type = (el.getAttribute("type") || "").toLowerCase();
-    if (!["button", "input", "a"].includes(tag) && el.getAttribute("role") !== "button") return null;
+    const className = el.getAttribute("class") || "";
+    const role = el.getAttribute("role") || "";
+    if (!["button", "input", "a"].includes(tag) && role !== "button") return null;
     if (tag === "input" && !["submit", "button"].includes(type)) return null;
+    if (tag === "a" && role !== "button" && !/\b(btn|button)\b/i.test(className)) return null;
     if (!isVisible(el) || isDisabled(el)) return null;
 
     const form = el.closest("form");
@@ -307,7 +310,8 @@ DETECT_SCRIPT = r"""
       score -= negatives.length * 30;
       reasons.push(`negative terms: ${negatives.slice(0, 6).join(", ")}`);
     }
-    if (score < 25) return null;
+    if (score < 45) return null;
+    if (!positives.length && !(preferredFormSelector && formSelector === preferredFormSelector)) return null;
     return {
       selector: selectorFor(el),
       formSelector,
@@ -551,6 +555,8 @@ def detect_candidates(page: Any) -> dict[str, list[dict[str, Any]]]:
 
 def best_signup_link(page: Any) -> dict[str, str] | None:
     candidates: list[dict[str, str]] = []
+    current_url = page.url.split("#", 1)[0].rstrip("/")
+    current_host = urlparse(page.url).netloc.lower()
     for frame in page.frames:
         try:
             links = frame.locator("a[href]").evaluate_all(
@@ -565,22 +571,56 @@ def best_signup_link(page: Any) -> dict[str, str] | None:
         except PlaywrightError:
             continue
         for link in links:
-            blob = " ".join(str(link.get(key, "")) for key in ("href", "text", "aria", "title", "className"))
+            href = str(link.get("href") or "")
+            text = str(link.get("text") or link.get("aria") or link.get("title") or "").strip()
+            class_name = str(link.get("className") or "")
+            if not href or href.split("#", 1)[0].rstrip("/") == current_url:
+                continue
+            link_host = urlparse(href).netloc.lower()
+            same_site = bool(
+                current_host
+                and link_host
+                and (
+                    current_host == link_host
+                    or current_host.endswith("." + link_host)
+                    or link_host.endswith("." + current_host)
+                )
+            )
+            if len(text) > 120:
+                continue
+
+            text_blob = " ".join(str(link.get(key, "")) for key in ("text", "aria", "title", "className"))
+            href_blob = href.lower()
+            blob = f"{href} {text_blob}"
             if not SIGNUP_LINK_RE.search(blob):
                 continue
             score = 0
-            lowered = blob.lower()
-            for term in ("newsletter", "subscribe", "sign up", "signup", "register", "email"):
-                if term in lowered:
+            lowered_text = text_blob.lower()
+            lowered_href = href_blob.lower()
+            for term in ("subscribe", "signup", "sign-up", "register", "newsletter", "email"):
+                if term in lowered_href:
+                    score += 3
+            for term in ("subscribe", "sign up", "signup", "register", "newsletter", "email"):
+                if term in lowered_text:
                     score += 1
-            if any(term in lowered for term in ("unsubscribe", "privacy", "terms", "login", "sign in")):
-                score -= 3
-            if score <= 0:
+            if same_site:
+                score += 4
+            if re.search(r"\b(btn|button|cta|nav|menu)\b", class_name, re.I):
+                score += 1
+            strong_text = any(term in lowered_text for term in ("subscribe", "sign up", "signup", "register", "join"))
+            if not same_site and not strong_text:
+                continue
+            if any(
+                term in f"{lowered_href} {lowered_text}"
+                for term in ("unsubscribe", "privacy", "terms", "login", "sign in", "podcast", "watch?v=", "refresh")
+            ):
+                score -= 5
+            if score < 3:
                 continue
             candidates.append(
                 {
-                    "href": str(link.get("href") or ""),
-                    "text": str(link.get("text") or link.get("aria") or link.get("title") or "")[:250],
+                    "href": href,
+                    "text": text[:250],
                     "score": str(score),
                 }
             )
@@ -612,6 +652,61 @@ def dismiss_overlays(page: Any, max_clicks: int) -> list[str]:
         except PlaywrightError:
             continue
     return actions
+
+
+def click_signup_reveal_control(page: Any, settle_ms: int) -> str:
+    """Click a non-form signup/newsletter control that may reveal a modal."""
+    patterns = [
+        r"newsletter",
+        r"subscribe",
+        r"sign\s*up",
+        r"signup",
+        r"register",
+        r"email alerts?",
+    ]
+    for pattern in patterns:
+        name = re.compile(pattern, re.I)
+        for locator in (page.get_by_role("button", name=name), page.get_by_role("link", name=name)):
+            try:
+                count = min(locator.count(), 5)
+            except PlaywrightError:
+                continue
+            for index in range(count):
+                try:
+                    candidate = locator.nth(index)
+                    if not candidate.is_visible(timeout=500):
+                        continue
+                    candidate.evaluate(
+                        """
+                        el => {
+                          if (el.closest('form')) throw new Error('inside form');
+                        }
+                        """
+                    )
+                    text = candidate.inner_text(timeout=500).strip()
+                    candidate.click(timeout=1500)
+                    page.wait_for_timeout(max(500, settle_ms))
+                    return text or pattern
+                except PlaywrightError:
+                    continue
+    return ""
+
+
+def encourage_lazy_signup_render(page: Any, settle_ms: int) -> None:
+    try:
+        page.evaluate(
+            """
+            () => {
+              const root = document.scrollingElement || document.documentElement || document.body;
+              if (root) window.scrollTo(0, root.scrollHeight || 0);
+            }
+            """
+        )
+        page.wait_for_timeout(max(250, min(settle_ms, 1000)))
+        page.evaluate("window.scrollTo(0, 0)")
+        page.wait_for_timeout(250)
+    except PlaywrightError as exc:
+        LOGGER.debug("Lazy-render scroll failed: %s", compact_error(exc))
 
 
 def fill_email_if_requested(page: Any, candidate: dict[str, Any], email: str, timeout_ms: int) -> tuple[bool, str]:
@@ -701,7 +796,15 @@ def probe_job(context: Any, job: dict[str, Any], args: argparse.Namespace, test_
         dismissed = dismiss_overlays(page, args.dismiss_overlay_clicks)
         if dismissed:
             page.wait_for_timeout(args.settle_ms)
+        encourage_lazy_signup_render(page, args.settle_ms)
         detected = detect_candidates(page)
+        reveal_text = ""
+
+        if not detected["email_inputs"]:
+            reveal_text = click_signup_reveal_control(page, args.settle_ms)
+            if reveal_text:
+                detected = detect_candidates(page)
+
         signup_link = None
         navigation_attempted = False
         navigation_success = False
@@ -714,7 +817,12 @@ def probe_job(context: Any, job: dict[str, Any], args: argparse.Namespace, test_
                     response = page.goto(signup_link["href"], wait_until="domcontentloaded", timeout=args.timeout * 1000)
                     page.wait_for_timeout(args.settle_ms)
                     dismissed.extend(dismiss_overlays(page, args.dismiss_overlay_clicks))
+                    encourage_lazy_signup_render(page, args.settle_ms)
                     detected = detect_candidates(page)
+                    if not detected["email_inputs"]:
+                        reveal_text = click_signup_reveal_control(page, args.settle_ms)
+                        if reveal_text:
+                            detected = detect_candidates(page)
                     navigation_success = True
                 except PlaywrightError as exc:
                     row["browser_failure_type"] = "signup_navigation_failed"
@@ -739,7 +847,7 @@ def probe_job(context: Any, job: dict[str, Any], args: argparse.Namespace, test_
                 "browser_load_success": str(load_success).lower(),
                 "elapsed_seconds": f"{time.monotonic() - started:.3f}",
                 "dismissed_overlay_count": len(dismissed),
-                "dismissed_overlay_actions": json_cell(dismissed),
+                "dismissed_overlay_actions": json_cell(dismissed + ([f"revealed:{reveal_text}"] if reveal_text else [])),
                 "signup_navigation_attempted": str(navigation_attempted).lower(),
                 "signup_navigation_success": str(navigation_success).lower(),
                 "signup_navigation_url": signup_link.get("href", "") if signup_link else "",

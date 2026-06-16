@@ -79,6 +79,59 @@ EXPANSION_QUERIES = [
     '"daily roundup" email newsletter',
     '"daily summary" email newsletter',
 ]
+MAINSTREAM_SITE_EXCLUSIONS = [
+    "reddit.com",
+    "youtube.com",
+    "facebook.com",
+    "instagram.com",
+    "tiktok.com",
+    "x.com",
+    "twitter.com",
+    "linkedin.com",
+    "pinterest.com",
+    "wikipedia.org",
+    "google.com",
+    "medium.com",
+    "substack.com",
+    "nytimes.com",
+    "washingtonpost.com",
+    "wsj.com",
+    "bloomberg.com",
+    "reuters.com",
+    "apnews.com",
+    "cnn.com",
+    "bbc.com",
+    "bbc.co.uk",
+    "theguardian.com",
+    "foxnews.com",
+    "nbcnews.com",
+    "cbsnews.com",
+    "abcnews.go.com",
+    "usatoday.com",
+    "npr.org",
+    "politico.com",
+    "axios.com",
+    "forbes.com",
+    "businessinsider.com",
+    "time.com",
+    "newsweek.com",
+    "theatlantic.com",
+    "newyorker.com",
+    "economist.com",
+    "ft.com",
+    "marketwatch.com",
+    "cnbc.com",
+    "yahoo.com",
+    "msn.com",
+    "wired.com",
+    "techcrunch.com",
+    "theverge.com",
+    "vox.com",
+    "buzzfeed.com",
+    "huffpost.com",
+    "people.com",
+]
+MAINSTREAM_EXCLUSION_QUERY = " ".join(f"-site:{site}" for site in MAINSTREAM_SITE_EXCLUSIONS)
 LOGGER = logging.getLogger("apify_google_newsletter_search")
 
 RUNNING_STATUSES = {"READY", "RUNNING"}
@@ -185,6 +238,11 @@ def load_query_file(path: str | None) -> list[str]:
     return queries
 
 
+def append_mainstream_exclusions(query: str) -> str:
+    normalized = " ".join(query.split())
+    return f"{normalized} {MAINSTREAM_EXCLUSION_QUERY}"
+
+
 def build_queries(query_mode: str, query_file: str | None) -> list[str]:
     queries = list(DEFAULT_QUERIES)
     if query_mode == "expanded":
@@ -194,7 +252,7 @@ def build_queries(query_mode: str, query_file: str | None) -> list[str]:
                 queries.append(pattern.format(topic=topic))
 
     queries.extend(load_query_file(query_file))
-    return dedupe_preserving_order(queries)
+    return [append_mainstream_exclusions(query) for query in dedupe_preserving_order(queries)]
 
 
 def actor_id_to_path(actor_id: str) -> str:
